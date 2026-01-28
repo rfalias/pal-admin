@@ -5,9 +5,11 @@ services:
     restart: unless-stopped
     network_mode: bridge
     environment:
-      - ADMIN_TOKEN=changeme123 
+      - ADMIN_TOKEN=API_ADMIN_PASS  # Set your token here
     volumes:
+      # This allows the container to check status and restart the target
       - /var/run/docker.sock:/var/run/docker.sock
+      - /home/palworld/Pal/Saved/SaveGames/0/D9A705BAA1304D8FA7787A4F11A6DFB3:/saves
     labels:
       - traefik.enable=true
       - traefik.protocol=http

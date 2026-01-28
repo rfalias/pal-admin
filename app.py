@@ -2,15 +2,21 @@ from flask import Flask, request, render_template_string, jsonify
 import docker
 import os
 import requests
+import shutil
 from requests.auth import HTTPBasicAuth
 
 app = Flask(__name__)
 client = docker.from_env()
 
+# --- Config ---
 SECRET_TOKEN = os.environ.get("ADMIN_TOKEN", "changeme123")
 TARGET_CONTAINER = "palworld-server"
 BASE_URL = "http://192.168.3.22:8212/v1/api"
-AUTH = HTTPBasicAuth("admin", "PalworldAdminPassword")
+AUTH = HTTPBasicAuth("admin", "API_PASS")
+
+# Filesystem Paths
+SAVE_PATH = "/saves"
+BACKUP_PATH = "/saves/backup/world"
 
 HTML_PAGE = """
 <!DOCTYPE html>
@@ -50,6 +56,8 @@ HTML_PAGE = """
         #settings-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; font-family: monospace; font-size: 0.9em; }
         .setting-item { background: #1a1a1a; padding: 8px; border-radius: 4px; display: flex; justify-content: space-between; }
         .setting-key { color: #0cf; }
+        
+        .warning-box { background: #420; border: 1px solid #f90; padding: 15px; border-radius: 8px; margin-bottom: 20px; color: #f90; }
     </style>
 </head>
 <body>
@@ -61,7 +69,10 @@ HTML_PAGE = """
 
         <div class="tab-bar">
             <button class="tab-btn active" onclick="showTab('main')">Dashboard</button>
-            <button class="tab-btn" onclick="showTab('settings')">Server Settings</button>
+            <button class="tab-btn" onclick="showTab('settings')">Settings</button>
+            {% if is_admin %}
+            <button class="tab-btn" onclick="showTab('recovery')">Recovery</button>
+            {% endif %}
         </div>
 
         <div id="tab-main" class="tab-content active">
@@ -85,15 +96,15 @@ HTML_PAGE = """
                 <h3 style="color: #d32f2f; margin-top: 0;">Admin Controls</h3>
                 <div class="admin-grid">
                     <div>
-                        <button class="btn-red" onclick="handleRestart()">Restart Container</button><br><br>
+                        <button class="btn-red" onclick="handlePower('restart')">Restart Container</button><br><br>
                         <button class="btn-green" onclick="handleSave()">Save World Now</button>
-                        <div id="save-feedback"></div>
+                        <div id="save-feedback" style="margin-top:10px;"></div>
                     </div>
                     <div>
                         <p><strong>Announcement:</strong></p>
-                        <input type="text" id="announceInput" placeholder="Message..." style="width:70%; padding:10px; background:#111; color:#fff; border:1px solid #444;">
+                        <input type="text" id="announceInput" placeholder="Message..." style="width:70%; padding:10px; background:#111; color:#fff; border:1px solid #444; border-radius:6px;">
                         <button class="btn-blue" onclick="handleAnnounce()">Send</button>
-                        <div id="announce-feedback"></div>
+                        <div id="announce-feedback" style="margin-top:10px;"></div>
                     </div>
                 </div>
             </div>
@@ -103,12 +114,34 @@ HTML_PAGE = """
         <div id="tab-settings" class="tab-content">
             <div class="card">
                 <h3>World Configuration</h3>
-                <div id="settings-grid">Loading settings...</div>
+                <div id="settings-grid">Loading...</div>
             </div>
         </div>
+
+        {% if is_admin %}
+        <div id="tab-recovery" class="tab-content">
+            <div class="warning-box">
+                <strong>⚠️ RECOVERY MODE</strong><br>
+                The server <b>MUST</b> be stopped before restoring. This will overwrite current data.
+                An emergency backup will be created in <code>/saves/emergency_backup</code>.
+            </div>
+            <div class="card">
+                <button class="btn-red" onclick="handlePower('stop')">Stop Server</button>
+                <button class="btn-green" onclick="handlePower('start')">Start Server</button>
+            </div>
+            <div class="card">
+                <h3>Available Backups</h3>
+                <table>
+                    <thead><tr><th>Timestamp</th><th>Action</th></tr></thead>
+                    <tbody id="backup-list"></tbody>
+                </table>
+            </div>
+        </div>
+        {% endif %}
     </div>
 
     <script>
+        const token = "{{ token }}";
         const isAdmin = {{ "true" if is_admin else "false" }};
 
         function showTab(tabName) {
@@ -117,27 +150,31 @@ HTML_PAGE = """
             document.getElementById('tab-' + tabName).classList.add('active');
             event.currentTarget.classList.add('active');
             if(tabName === 'settings') updateSettings();
+            if(tabName === 'recovery' && isAdmin) updateBackups();
         }
 
         async function updateDashboard() {
             try {
-                const [status, metrics, players] = await Promise.all([
-                    fetch("/status").then(r => r.json()),
-                    fetch("/metrics").then(r => r.json()),
-                    fetch("/players").then(r => r.json())
-                ]);
-                document.getElementById("status-text").innerText = status.status;
-                document.getElementById("m-fps").innerText = metrics.serverfps || 0;
-                document.getElementById("m-players").innerText = metrics.currentplayernum || 0;
-                document.getElementById("m-time").innerText = (metrics.serverframetime || 0).toFixed(2);
-                document.getElementById("m-uptime").innerText = Math.floor((metrics.uptime || 0) / 60) + "m";
+                const s = await fetch("/status").then(r => r.json());
+                document.getElementById("status-text").innerText = s.status.toUpperCase();
+                
+                if (s.status === "running") {
+                    const [metrics, players] = await Promise.all([
+                        fetch("/metrics").then(r => r.json()),
+                        fetch("/players").then(r => r.json())
+                    ]);
+                    document.getElementById("m-fps").innerText = metrics.serverfps || 0;
+                    document.getElementById("m-players").innerText = metrics.currentplayernum || 0;
+                    document.getElementById("m-time").innerText = (metrics.serverframetime || 0).toFixed(2);
+                    document.getElementById("m-uptime").innerText = Math.floor((metrics.uptime || 0) / 60) + "m";
 
-                const pList = document.getElementById("player-list");
-                pList.innerHTML = (players.players || []).map(p => `
-                    <tr><td>${p.name}</td><td>${p.level}</td><td>${Math.round(p.ping)}ms</td>
-                    ${isAdmin ? `<td><button class="btn-kick" onclick="handleKick('${p.userId}', '${p.name}')">Kick</button></td>` : ''}</tr>
-                `).join('') || '<tr><td colspan="4">No players online</td></tr>';
-            } catch (err) { console.error(err); }
+                    const pList = document.getElementById("player-list");
+                    pList.innerHTML = (players.players || []).map(p => `
+                        <tr><td>${p.name}</td><td>${p.level}</td><td>${Math.round(p.ping)}ms</td>
+                        ${isAdmin ? `<td><button class="btn-kick" onclick="handleKick('${p.userId}')">Kick</button></td>` : ''}</tr>
+                    `).join('') || '<tr><td colspan="4" style="text-align:center;">No players online</td></tr>';
+                }
+            } catch (err) {}
         }
 
         async function updateSettings() {
@@ -151,55 +188,82 @@ HTML_PAGE = """
             } catch (err) { grid.innerText = "Error loading settings."; }
         }
 
-        async function handleKick(uId, name) {
-            const msg = prompt(`Kick ${name}? Reason:`, "Admin Kick");
-            if (msg === null) return;
-            const res = await fetch("/kick?token={{ token }}", {
-                method: "POST",
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({ userid: uId, message: msg })
-            });
-            if (res.ok) updateDashboard();
+        async function updateBackups() {
+            if(!isAdmin) return;
+            const list = document.getElementById("backup-list");
+            try {
+                const res = await fetch("/list-backups?token="+token);
+                const backups = await res.json();
+                list.innerHTML = backups.map(b => `
+                    <tr><td>${b}</td><td><button class="btn-blue" style="padding:5px 10px; font-size:0.8em;" onclick="handleRestore('${b}')">Restore</button></td></tr>
+                `).reverse().join('') || '<tr><td colspan="2">No backups found.</td></tr>';
+            } catch (err) { list.innerHTML = '<tr><td>Error loading backups.</td></tr>'; }
         }
 
-        async function handleSave() {
-            const res = await fetch("/save?token={{ token }}", { method: "POST" });
-            document.getElementById("save-feedback").innerText = res.ok ? "✅ Saved" : "❌ Error";
+        async function handleRestore(folder) {
+            if(!isAdmin) return;
+            const s = await fetch("/status").then(r => r.json());
+            if(s.status === "running") return alert("STOP the server first!");
+            if(!confirm(`Restore ${folder}?`)) return;
+            const res = await fetch("/restore?token="+token, {
+                method:"POST", 
+                headers:{'Content-Type':'application/json'},
+                body: JSON.stringify({folder: folder})
+            });
+            const d = await res.json();
+            alert(d.message);
+        }
+
+        async function handleKick(uId) {
+            if(!isAdmin) return;
+            const msg = prompt("Reason for kick?");
+            if(!msg) return;
+            await fetch("/kick?token="+token, {
+                method:"POST",
+                headers:{'Content-Type':'application/json'},
+                body: JSON.stringify({userid: uId, message: msg})
+            });
+            updateDashboard();
         }
 
         async function handleAnnounce() {
+            if(!isAdmin) return;
             const msg = document.getElementById("announceInput").value;
-            const res = await fetch("/announce?token={{ token }}", {
-                method: "POST",
-                headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-                body: "message=" + encodeURIComponent(msg)
+            await fetch("/announce?token="+token, {
+                method:"POST",
+                headers:{'Content-Type':'application/x-www-form-urlencoded'},
+                body: "message="+encodeURIComponent(msg)
             });
-            if (res.ok) document.getElementById("announce-feedback").innerText = "✅ Sent";
+            document.getElementById("announce-feedback").innerText = "✅ Sent";
         }
 
-        async function handleRestart() {
-            if(confirm("Restart Server?")) fetch("/restart?token={{ token }}", {method:"POST"});
+        async function handleSave() {
+            if(!isAdmin) return;
+            const res = await fetch("/save?token="+token, {method:"POST"});
+            document.getElementById("save-feedback").innerText = res.ok ? "✅ Saved" : "❌ Error";
         }
 
-        setInterval(updateDashboard, 30000);
+        async function handlePower(action) {
+            if(!isAdmin) return;
+            if(confirm(action + " server?")) {
+                await fetch(`/power/${action}?token=${token}`, {method:"POST"});
+                setTimeout(updateDashboard, 2000);
+            }
+        }
+
+        setInterval(updateDashboard, 15000);
         updateDashboard();
     </script>
 </body>
 </html>
 """
 
-def fetch_pal_api(endpoint, method="GET", payload=None):
-    try:
-        url = f"{BASE_URL}/{endpoint}"
-        if method == "POST":
-            return requests.post(url, auth=AUTH, json=payload, timeout=5)
-        return requests.get(url, auth=AUTH, timeout=3)
-    except: return None
+# --- Backend Routes ---
 
 @app.route("/")
 def index():
-    token = request.args.get("token")
-    return render_template_string(HTML_PAGE, is_admin=(token == SECRET_TOKEN), token=token)
+    t = request.args.get("token")
+    return render_template_string(HTML_PAGE, is_admin=(t == SECRET_TOKEN), token=t)
 
 @app.route("/status")
 def status():
@@ -208,45 +272,82 @@ def status():
 
 @app.route("/metrics")
 def metrics():
-    r = fetch_pal_api("metrics")
-    return jsonify(r.json() if r else {})
+    try: return jsonify(requests.get(f"{BASE_URL}/metrics", auth=AUTH, timeout=2).json())
+    except: return jsonify({})
 
 @app.route("/players")
 def players():
-    r = fetch_pal_api("players")
-    return jsonify(r.json() if r else {})
+    try: return jsonify(requests.get(f"{BASE_URL}/players", auth=AUTH, timeout=2).json())
+    except: return jsonify({})
 
 @app.route("/settings")
 def settings():
-    r = fetch_pal_api("settings")
-    return jsonify(r.json() if r else {})
+    try: return jsonify(requests.get(f"{BASE_URL}/settings", auth=AUTH, timeout=2).json())
+    except: return jsonify({})
 
-@app.route("/kick", methods=["POST"])
-def kick_player():
-    if request.args.get("token") != SECRET_TOKEN: return "Unauthorized", 403
-    r = fetch_pal_api("kick", method="POST", payload=request.json)
-    return (r.text, r.status_code) if r else ("API Error", 500)
+# ADMIN PROTECTED ROUTES Below
 
-@app.route("/announce", methods=["POST"])
-def announce():
+@app.route("/list-backups")
+def list_backups():
+    if request.args.get("token") != SECRET_TOKEN: return jsonify([]), 403
+    try:
+        return jsonify(sorted([d for d in os.listdir(BACKUP_PATH) if os.path.isdir(os.path.join(BACKUP_PATH, d))]))
+    except: return jsonify([])
+
+@app.route("/restore", methods=["POST"])
+def restore():
     if request.args.get("token") != SECRET_TOKEN: return "Unauthorized", 403
-    msg = request.form.get("message")
-    r = fetch_pal_api("announce", method="POST", payload={"message": msg})
-    return ("OK", 200) if (r and r.status_code == 200) else ("Error", 500)
+    if client.containers.get(TARGET_CONTAINER).status == "running":
+        return jsonify({"message": "Server must be STOPPED!"}), 400
+    
+    folder = request.json.get("folder")
+    src = os.path.join(BACKUP_PATH, folder)
+    emergency = os.path.join(SAVE_PATH, "emergency_backup")
+
+    try:
+        if os.path.exists(emergency): shutil.rmtree(emergency)
+        os.makedirs(emergency)
+        for item in os.listdir(SAVE_PATH):
+            if item not in ["backup", "emergency_backup", "backup_crash"]:
+                s, d = os.path.join(SAVE_PATH, item), os.path.join(emergency, item)
+                if os.path.isdir(s): shutil.copytree(s, d)
+                else: shutil.copy2(s, d)
+
+        for item in os.listdir(SAVE_PATH):
+            if item not in ["backup", "emergency_backup", "backup_crash"]:
+                p = os.path.join(SAVE_PATH, item)
+                if os.path.isdir(p): shutil.rmtree(p)
+                else: os.remove(p)
+
+        for item in os.listdir(src):
+            s, d = os.path.join(src, item), os.path.join(SAVE_PATH, item)
+            if os.path.isdir(s): shutil.copytree(s, d)
+            else: shutil.copy2(s, d)
+
+        return jsonify({"message": f"Restored {folder}!"})
+    except Exception as e:
+        return jsonify({"message": str(e)}), 500
+
+@app.route("/power/<action>", methods=["POST"])
+def power(action):
+    if request.args.get("token") != SECRET_TOKEN: return "Unauthorized", 403
+    c = client.containers.get(TARGET_CONTAINER)
+    if action == "stop": c.stop()
+    elif action == "start": c.start()
+    elif action == "restart": c.restart()
+    return "OK"
 
 @app.route("/save", methods=["POST"])
-def save_world():
+def save():
     if request.args.get("token") != SECRET_TOKEN: return "Unauthorized", 403
-    r = fetch_pal_api("save", method="POST")
-    return ("OK", 200) if (r and r.status_code == 200) else ("Error", 500)
+    requests.post(f"{BASE_URL}/save", auth=AUTH, timeout=5)
+    return "OK"
 
-@app.route("/restart", methods=["POST"])
-def restart():
+@app.route("/kick", methods=["POST"])
+def kick():
     if request.args.get("token") != SECRET_TOKEN: return "Unauthorized", 403
-    try:
-        client.containers.get(TARGET_CONTAINER).restart()
-        return "OK", 200
-    except Exception as e: return str(e), 500
+    requests.post(f"{BASE_URL}/kick", auth=AUTH, json=request.json, timeout=5)
+    return "OK"
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=80)
