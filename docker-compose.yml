@@ -1,0 +1,20 @@
+services:
+  pal-admin:
+    build: .
+    container_name: pal-admin-tool
+    restart: unless-stopped
+    network_mode: bridge
+    environment:
+      - ADMIN_TOKEN=changeme123 
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    labels:
+      - traefik.enable=true
+      - traefik.protocol=http
+      - traefik.http.middlewares.pal-admin-whitelist.ipwhitelist.sourcerange=127.0.0.1/32, 192.168.0.0/16, 172.0.0.0/8, 0.0.0.0/0
+      - traefik.http.routers.pal-admin.rule=Host(`pal-admin.yourdomain.com`) 
+      - traefik.http.routers.pal-admin.entrypoints=websecure
+      - traefik.http.services.pal-admin.loadbalancer.server.port=80
+      - traefik.http.routers.pal-admin.service=pal-admin
+      - traefik.http.routers.pal-admin.tls.certresolver=mydnschallenge
+      - traefik.http.routers.pal-admin.middlewares=pal-admin-whitelist
